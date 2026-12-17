@@ -1,0 +1,71 @@
+name: Image HEX GPS Deep Scan
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.jpg"
+      - "*.jpeg"
+      - "*.heic"
+      - "*.heif"
+      - ".github/workflows/gps-hex-scan.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  hex-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install scan tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xxd python3 libimage-exiftool-perl
+
+      - name: Full HEX dump and encoded-string sweep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p forensic-reports/hex forensic-reports/hex-markers forensic-reports/metadata
+          shopt -s nullglob
+          images=( *.jpg *.jpeg *.heic *.heif *.JPG *.JPEG *.HEIC *.HEIF )
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "No supported images in repository root."
+            exit 0
+          fi
+          for image in "${images[@]}"; do
+            safe="${image//[^a-zA-Z0-9._-]/_}"
+            echo "HEX scan: $image"
+            xxd -g 1 -c 16 "$image" > "forensic-reports/hex/$safe.hex.txt"
+            exiftool -json -G4 -a -u -ee3 -api RequestAll=3 "$image" > "forensic-reports/metadata/$safe.json"
+            python3 - "$image" "forensic-reports/hex-markers/$safe.marker-scan.txt" <<'PY'
+          import sys, re
+          from pathlib import Path
+          source, output = sys.argv[1], sys.argv[2]
+          data = Path(source).read_bytes()
+          terms = re.compile(r'GPS|latitude|longitude|coordinate|location|geotag|altitude|position|map|geo', re.I)
+          coord = re.compile(r'(?<!\d)[+-]?\d{1,3}\.\d{4,}(?!\d)')
+          found = []
+          for enc in ('latin1', 'utf-16le', 'utf-16be'):
+              text = data.decode(enc, errors='ignore')
+              for i, line in enumerate(text.splitlines()):
+                  if terms.search(line) or coord.search(line):
+                      found.append(f'[{enc}] line {i+1}: {line[:500]}')
+          Path(output).write_text('\n'.join(found) if found else 'No textual GPS/coordinate markers detected in decoded byte streams.\n')
+          print(f'{source}: {len(found)} candidate lines')
+          PY
+            echo "Exif GPS tags:"
+            exiftool -a -G1 -s -GPSLatitude -GPSLongitude -GPSAltitude -GPSDateStamp -GPSTimeStamp "$image" || true
+          done
+
+      - name: Upload HEX and marker reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-hex-gps-scan
+          path: forensic-reports/
+          if-no-files-found: warn
+          retention-days: 14
