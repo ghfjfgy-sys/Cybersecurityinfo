@@ -1,0 +1,115 @@
+name: Deep Image Security Audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**/*.jpg"
+      - "**/*.jpeg"
+      - "**/*.png"
+      - "**/*.webp"
+      - "**/*.heic"
+      - "**/*.heif"
+      - ".github/workflows/deep-image-security-audit.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-security-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Defensive image file audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install inspection tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             file libimage-exiftool-perl imagemagick libheif-examples
+          python3 -m pip install --break-system-packages --no-cache-dir Pillow
+
+      - name: Analyze images safely
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p security-reports
+          python3 <<'PY'
+          import json, os, subprocess, hashlib, mimetypes
+          from pathlib import Path
+          from PIL import Image, UnidentifiedImageError
+
+          Image.MAX_IMAGE_PIXELS = 100_000_000
+          exts = {".jpg",".jpeg",".png",".webp",".heic",".heif",".tif",".tiff",".gif",".bmp"}
+          skip = {".git", ".github", "security-reports"}
+          files = [p for p in Path(".").rglob("*") if p.is_file() and p.suffix.lower() in exts and not any(part in skip for part in p.parts)]
+          report = []
+          for p in files:
+              item = {"file": str(p), "size_bytes": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(), "findings": [], "checks": {}}
+              data = p.read_bytes()
+              item["checks"]["file_magic"] = subprocess.run(["file", "-b", str(p)], capture_output=True, text=True).stdout.strip()
+              item["checks"]["exiftool"] = subprocess.run(["exiftool", "-json", "-G1", "-a", "-u", str(p)], capture_output=True, text=True).stdout
+              # Flag suspicious signature mismatch and common appended payload indicators; these are leads, not proof.
+              signatures = {".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff", ".png": b"\x89PNG\r\n\x1a\n", ".gif": b"GIF8", ".webp": b"RIFF"}
+              sig = signatures.get(p.suffix.lower())
+              if sig and not data.startswith(sig):
+                  item["findings"].append({"severity":"medium","type":"extension_signature_mismatch","detail":"File extension does not match expected leading signature."})
+              if p.suffix.lower() in {".jpg",".jpeg"} and data.find(b"\xff\xd9") not in (-1, len(data)-2):
+                  end = data.rfind(b"\xff\xd9")
+                  if end >= 0 and end + 2 < len(data):
+                      tail = data[end+2:]
+                      if tail.strip(b"\x00\r\n\t "):
+                          item["findings"].append({"severity":"medium","type":"data_after_jpeg_eoi","detail":f"{len(tail)} trailing bytes after JPEG end marker; may be benign or indicate appended content."})
+              try:
+                  with Image.open(p) as im:
+                      item["checks"]["decoder_format"] = im.format
+                      item["checks"]["dimensions"] = list(im.size)
+                      item["checks"]["frames"] = getattr(im, "n_frames", 1)
+                      im.verify()
+                  # Reopen and actually decode frame 0 where Pillow supports it.
+                  with Image.open(p) as im:
+                      im.load()
+                  item["checks"]["decode"] = "passed"
+              except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError, Image.DecompressionBombWarning) as e:
+                  item["checks"]["decode"] = "failed"
+                  item["findings"].append({"severity":"high","type":"decoder_rejection_or_limit","detail":str(e)[:500]})
+              except Exception as e:
+                  item["checks"]["decode"] = "error"
+                  item["findings"].append({"severity":"medium","type":"unexpected_decoder_error","detail":str(e)[:500]})
+              # Parse metadata GPS presence without exposing coordinates in summary.
+              try:
+                  meta = json.loads(item["checks"]["exiftool"] or "[]")
+                  tags = meta[0] if meta else {}
+                  gps = any(k.lower().startswith("gps") for k in tags)
+                  item["checks"]["gps_metadata_present"] = gps
+                  if gps:
+                      item["findings"].append({"severity":"info","type":"gps_metadata","detail":"GPS tags present; inspect locally before sharing the image."})
+              except Exception:
+                  item["checks"]["metadata_parse"] = "failed"
+              report.append(item)
+
+          summary = {"scanned_count": len(report), "files": report}
+          Path("security-reports/image-audit.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False))
+          rows = []
+          for item in report:
+              findings = item["findings"] or [{"severity":"info","type":"no_flagged_indicators","detail":"No indicators flagged by these checks."}]
+              for f in findings:
+                  rows.append(f"<tr><td>{item['file']}</td><td>{f['severity']}</td><td>{f['type']}</td><td>{f['detail']}</td></tr>")
+          html = "<!doctype html><meta charset='utf-8'><title>Image Security Audit</title><h1>Image Security Audit</h1><p>Scanned: "+str(len(report))+"</p><table border='1' cellpadding='6'><tr><th>File</th><th>Severity</th><th>Finding</th><th>Details</th></tr>"+"".join(rows)+"</table><p>Static indicators are not proof of exploitability. Validate findings with controlled, authorized testing.</p>"
+          Path("security-reports/image-audit.html").write_text(html)
+          print(f"Audited {len(report)} image(s). Reports generated.")
+          PY
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-image-security-audit
+          path: security-reports/
+          if-no-files-found: warn
+          retention-days: 14
