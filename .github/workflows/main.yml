@@ -1,4 +1,4 @@
-name: Image Forensics - Full Metadata Scan
+name: Image Forensics - Enhanced Deep Scan
 
 on:
   workflow_dispatch:
@@ -15,21 +15,22 @@ permissions:
 
 jobs:
   scan:
-    name: Analyze repository images
+    name: Deep image metadata and structure analysis
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
       - name: Install forensic utilities
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl imagemagick libheif-examples file
+          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl imagemagick libheif-examples file binutils
           exiftool -ver
           magick -version
-      - name: Prepare output directory
-        run: mkdir -p forensic-reports
-      - name: Full metadata and file analysis
+          heif-info --version || true
+      - name: Prepare output directories
+        run: mkdir -p forensic-reports/metadata forensic-reports/structure forensic-reports/previews forensic-reports/strings forensic-reports/image-analysis
+      - name: Extended metadata and structure scan
         shell: bash
         run: |
           set -uo pipefail
@@ -40,16 +41,27 @@ jobs:
             exit 0
           fi
           for image in "${images[@]}"; do
-            echo "=================================================="
-            echo "Analyzing: $image"
-            echo "=================================================="
-            exiftool -json -G4 -a -u -ee3 -api RequestAll=3 "$image" > "forensic-reports/$image.exif.json"
-            exiftool -a -u -g1 -ee3 -api RequestAll=3 "$image" > "forensic-reports/$image.exif.txt" || true
-            magick identify -verbose "$image" > "forensic-reports/$image.identify.txt" 2>&1 || true
-            file "$image" > "forensic-reports/$image.file.txt" 2>&1 || true
-            sha256sum "$image" > "forensic-reports/$image.sha256.txt"
+            echo "Deep scan: $image"
+            safe="${image//[^a-zA-Z0-9._-]/_}"
+            exiftool -json -G4 -a -u -ee3 -api RequestAll=3 "$image" > "forensic-reports/metadata/$safe.json"
+            exiftool -a -u -g1 -ee3 -api RequestAll=3 "$image" > "forensic-reports/metadata/$safe.txt" || true
+            exiftool -v3 "$image" > "forensic-reports/structure/$safe.exiftool-v3.txt" 2>&1 || true
+            exiftool -htmlDump "$image" > "forensic-reports/structure/$safe.html" 2>&1 || true
+            exiftool -b -PreviewImage "$image" > "forensic-reports/previews/$safe-preview.jpg" 2>/dev/null || true
+            exiftool -b -ThumbnailImage "$image" > "forensic-reports/previews/$safe-thumbnail.jpg" 2>/dev/null || true
+            exiftool -b -JpgFromRaw "$image" > "forensic-reports/previews/$safe-jpgfromraw.jpg" 2>/dev/null || true
+            file "$image" > "forensic-reports/structure/$safe.file.txt" 2>&1 || true
+            strings -a -n 6 "$image" > "forensic-reports/strings/$safe.strings.txt" 2>&1 || true
+            sha256sum "$image" > "forensic-reports/structure/$safe.sha256.txt"
+            sha1sum "$image" > "forensic-reports/structure/$safe.sha1.txt"
+            md5sum "$image" > "forensic-reports/structure/$safe.md5.txt"
+            magick identify -verbose "$image" > "forensic-reports/image-analysis/$safe.identify.txt" 2>&1 || true
+            magick identify -format 'filename=%f\nformat=%m\nwidth=%w\nheight=%h\ncolorspace=%[colorspace]\ndepth=%z\nquality=%Q\ncompression=%C\norientation=%[orientation]\n' "$image" > "forensic-reports/image-analysis/$safe.summary.txt" 2>&1 || true
+            if [[ "$image" == *.heic || "$image" == *.HEIC || "$image" == *.heif || "$image" == *.HEIF ]]; then
+              heif-info "$image" > "forensic-reports/structure/$safe.heif-info.txt" 2>&1 || true
+            fi
             echo "--- Summary ---"
-            exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -GPSLatitude -GPSLongitude -GPSAltitude -GPSDateStamp -GPSTimeStamp "$image" || true
+            exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -OffsetTime -OffsetTimeOriginal -ExposureTime -FNumber -ISO -Flash -FocalLength -FocalLengthIn35mmFormat -GPSLatitude -GPSLongitude -GPSAltitude -GPSDateStamp -GPSTimeStamp "$image" || true
             lat="$(exiftool -s3 -GPSLatitude "$image" 2>/dev/null || true)"
             lon="$(exiftool -s3 -GPSLongitude "$image" 2>/dev/null || true)"
             if [ -n "$lat" ] && [ -n "$lon" ]; then
@@ -62,32 +74,35 @@ jobs:
         shell: bash
         run: |
           {
-            echo "# Image Forensics Scan"
+            echo "# Enhanced Image Forensics Report"
             echo
-            echo "Detailed EXIF/XMP/IPTC tags, image properties, file type and SHA-256 are available in the artifact."
+            echo "The artifact contains complete metadata, structural dumps, HTML dumps, embedded preview exports when present, printable strings, hashes, and image statistics."
             echo
             shopt -s nullglob
             images=( *.jpg *.jpeg *.heic *.heif *.JPG *.JPEG *.HEIC *.HEIF )
             for image in "${images[@]}"; do
+              safe="${image//[^a-zA-Z0-9._-]/_}"
               echo "## $image"
               echo
-              exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -GPSLatitude -GPSLongitude -GPSAltitude "$image" || true
+              exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -OffsetTime -OffsetTimeOriginal -ExposureTime -FNumber -ISO -Flash -FocalLength -FocalLengthIn35mmFormat -GPSLatitude -GPSLongitude -GPSAltitude "$image" || true
               lat="$(exiftool -s3 -GPSLatitude "$image" 2>/dev/null || true)"
               lon="$(exiftool -s3 -GPSLongitude "$image" 2>/dev/null || true)"
               if [ -n "$lat" ] && [ -n "$lon" ]; then
-                echo
-                echo "[Open GPS coordinates in Google Maps](https://www.google.com/maps?q=$lat,$lon)"
+                echo "[Open coordinates in Google Maps](https://www.google.com/maps?q=$lat,$lon)"
               else
-                echo
-                echo "No GPS coordinates found."
+                echo "GPS coordinates not present in extracted metadata."
               fi
               echo
+              if [ -f "forensic-reports/image-analysis/$safe.summary.txt" ]; then
+                cat "forensic-reports/image-analysis/$safe.summary.txt"
+                echo
+              fi
             done
           } | tee forensic-reports/REPORT.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload complete forensic reports
+      - name: Upload enhanced forensic reports
         uses: actions/upload-artifact@v4
         with:
-          name: image-forensics-reports
+          name: image-forensics-enhanced
           path: forensic-reports/
           if-no-files-found: warn
           retention-days: 14
