@@ -1,1 +1,93 @@
+name: Image Forensics - Full Metadata Scan
 
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.jpg"
+      - "*.jpeg"
+      - "*.heic"
+      - "*.heif"
+      - ".github/workflows/main.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Analyze repository images
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Install forensic utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl imagemagick libheif-examples file
+          exiftool -ver
+          magick -version
+      - name: Prepare output directory
+        run: mkdir -p forensic-reports
+      - name: Full metadata and file analysis
+        shell: bash
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          images=( *.jpg *.jpeg *.heic *.heif *.JPG *.JPEG *.HEIC *.HEIF )
+          if [ "${#images[@]}" -eq 0 ]; then
+            echo "::warning::No supported images found in repository root."
+            exit 0
+          fi
+          for image in "${images[@]}"; do
+            echo "=================================================="
+            echo "Analyzing: $image"
+            echo "=================================================="
+            exiftool -json -G4 -a -u -ee3 -api RequestAll=3 "$image" > "forensic-reports/$image.exif.json"
+            exiftool -a -u -g1 -ee3 -api RequestAll=3 "$image" > "forensic-reports/$image.exif.txt" || true
+            magick identify -verbose "$image" > "forensic-reports/$image.identify.txt" 2>&1 || true
+            file "$image" > "forensic-reports/$image.file.txt" 2>&1 || true
+            sha256sum "$image" > "forensic-reports/$image.sha256.txt"
+            echo "--- Summary ---"
+            exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -GPSLatitude -GPSLongitude -GPSAltitude -GPSDateStamp -GPSTimeStamp "$image" || true
+            lat="$(exiftool -s3 -GPSLatitude "$image" 2>/dev/null || true)"
+            lon="$(exiftool -s3 -GPSLongitude "$image" 2>/dev/null || true)"
+            if [ -n "$lat" ] && [ -n "$lon" ]; then
+              echo "Google Maps: https://www.google.com/maps?q=$lat,$lon"
+            else
+              echo "GPS: No latitude/longitude tags found."
+            fi
+          done
+      - name: Create Markdown report and job summary
+        shell: bash
+        run: |
+          {
+            echo "# Image Forensics Scan"
+            echo
+            echo "Detailed EXIF/XMP/IPTC tags, image properties, file type and SHA-256 are available in the artifact."
+            echo
+            shopt -s nullglob
+            images=( *.jpg *.jpeg *.heic *.heif *.JPG *.JPEG *.HEIC *.HEIF )
+            for image in "${images[@]}"; do
+              echo "## $image"
+              echo
+              exiftool -a -G1 -s -FileType -MIMEType -ImageWidth -ImageHeight -Make -Model -LensModel -Software -DateTimeOriginal -CreateDate -ModifyDate -GPSLatitude -GPSLongitude -GPSAltitude "$image" || true
+              lat="$(exiftool -s3 -GPSLatitude "$image" 2>/dev/null || true)"
+              lon="$(exiftool -s3 -GPSLongitude "$image" 2>/dev/null || true)"
+              if [ -n "$lat" ] && [ -n "$lon" ]; then
+                echo
+                echo "[Open GPS coordinates in Google Maps](https://www.google.com/maps?q=$lat,$lon)"
+              else
+                echo
+                echo "No GPS coordinates found."
+              fi
+              echo
+            done
+          } | tee forensic-reports/REPORT.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload complete forensic reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-forensics-reports
+          path: forensic-reports/
+          if-no-files-found: warn
+          retention-days: 14
